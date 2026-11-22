@@ -66,10 +66,16 @@ cd /media/sf_Projeto-CC
 A configuração pode usar, por exemplo:
 
 ```ini
-publish = north/station7/temperature qos=1 count=10 rate=2
 start_after = 2
 drain = 10
+ack_timeout = 0.250
+max_retransmissions = 3
+payload_size = 250
+publish = north/station7/temperature qos=1 count=200 rate=10
 ```
+
+Esta carga gera 200 publicações com cerca de 250 bytes de payload. O timeout
+de ACK é 250 ms e cada salto tenta retransmitir no máximo três vezes.
 
 ## Capturar com Wireshark
 
@@ -87,13 +93,14 @@ Antes de aplicar perdas, guardar uma primeira captura sem perdas, por exemplo:
 sem-perdas.pcapng
 ```
 
-Com 10 publicações e um subscriber, são esperados 40 datagramas UDP sem perdas:
+Com 200 publicações e um subscriber, são esperados 800 datagramas UDP sem
+perdas:
 
 ```text
-10 publicações publisher -> broker
-10 ACKs broker -> publisher
-10 entregas broker -> subscriber
-10 ACKs subscriber -> broker
+200 publicações publisher -> broker
+200 ACKs broker -> publisher
+200 entregas broker -> subscriber
+200 ACKs subscriber -> broker
 ```
 
 
@@ -164,6 +171,17 @@ Repetições do mesmo par:
 ```
 
 indicam retransmissões.
+
+Os identificadores têm âmbitos diferentes:
+
+- `message_id` identifica a publicação de ponta a ponta e mantém o mesmo valor
+  do publisher ao broker e ao subscriber;
+- `seq_num` identifica a transmissão entre dois nós. O publisher usa a sua
+  própria sequência na direção publisher -> broker; o broker usa outra
+  sequência na direção broker -> subscriber.
+
+Um ACK devolve o `message_id` da publicação e o `seq_num` do salto em que a
+transmissão foi feita.
 
 ## Testar expulsão de subscriber
 

@@ -10,7 +10,7 @@ sub2_pid=""
 pub_pid=""
 tcpdump_pid=""
 
-count="${COUNT:-1000}"
+count="${COUNT:-200}"
 rate="${RATE:-100}"
 
 cleanup() {
@@ -32,6 +32,8 @@ control_port = 7310
 data_port = 7311
 duration = 30
 evict_after = 5
+ack_timeout = 0.250
+max_retransmissions = 3
 EOF
 
 cat > "$work_dir/pub.conf" <<EOF
@@ -39,6 +41,9 @@ broker_control = 127.0.0.1:7310
 log = $work_dir/pub.log
 start_after = 2
 drain = 5
+ack_timeout = 0.250
+max_retransmissions = 3
+payload_size = 250
 publish = north/station7/temperature qos=1 count=$count rate=$rate
 EOF
 

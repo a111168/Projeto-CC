@@ -3,9 +3,7 @@ import time
 import threading
 import sys
 
-ACK_TIMEOUT = 0.25
 RETRANSMISSION_INTERVAL = 0.1   
-MAX_ACK_WAIT = 10.0
 
 from protocols.subcontrol import (
     desempacotar_connack,
@@ -16,7 +14,7 @@ from protocols.subcontrol import (
 from protocols.eventcast import empacotar_publicacao, desempacotar_ack, MSG_PUBLISH
 from log import registar_publicacao
 
-def receber_acks(udp_socket, destino_esperado, pendentes, ack_events, lock, stop_event):
+def receber_acks(udp_socket, destino_esperado, pendentes, lock, stop_event):
     udp_socket.settimeout(0.5)
 
     while not stop_event.is_set():
@@ -52,24 +50,30 @@ def receber_acks(udp_socket, destino_esperado, pendentes, ack_events, lock, stop
                 continue
 
             del pendentes[message_id]
-            evento_ack = ack_events.get(message_id)
-            if evento_ack is not None:
-                evento_ack.set()
-
             print(
                 f"[Publisher] ACK recebido: "
                 f"message_id={message_id}, seq_num={seq_num}"
             )
 
-def retransmitir_publicacoes(udp_socket,destino,pendentes,lock,stop_event,):
+def retransmitir_publicacoes(udp_socket, destino, pendentes, lock, stop_event, ack_timeout, max_retransmissions):
     while not stop_event.is_set():
         agora = time.monotonic()
         retransmissoes = []
 
         with lock:
             for message_id, mensagem in pendentes.items():
-                if agora - mensagem["ultimo_envio"] >= ACK_TIMEOUT:
+                if (agora - mensagem["ultimo_envio"] >= ack_timeout
+                        and mensagem["retransmissoes"] < max_retransmissions):
                     mensagem["ultimo_envio"] = agora
+                    mensagem["retransmissoes"] += 1
+                    mensagem["dados"] = empacotar_publicacao(
+                        MSG_PUBLISH,
+                        mensagem["qos"],
+                        mensagem["seq_num"],
+                        message_id,
+                        mensagem["topico"],
+                        mensagem["conteudo"],
+                    )
                     retransmissoes.append((message_id, mensagem["dados"]))
 
         for message_id, dados in retransmissoes:
@@ -77,7 +81,7 @@ def retransmitir_publicacoes(udp_socket,destino,pendentes,lock,stop_event,):
                 udp_socket.sendto(dados, destino)
                 print(
                     f"[Publisher] Publicação {message_id} não confirmada "
-                    f"pelo broker após {ACK_TIMEOUT} segundos. "
+                    f"pelo broker após {ack_timeout:.3f} segundos. "
                     f"Possível perda de publicação ou ACK. A retransmitir..."
                 )
             except OSError as erro:
@@ -99,13 +103,19 @@ def iniciar(process_id, config):
     udp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 
     pendentes = {}
-    ack_events = {}
     pendentes_lock = threading.Lock()
     stop_acks = threading.Event()
     thread_acks = None
     thread_retransmissoes = None
 
     try:
+        ack_timeout = float(config.get('ack_timeout', 0.250))
+        max_retransmissions = int(config.get('max_retransmissions', 3))
+        if ack_timeout <= 0:
+            raise ValueError("Timeout de ACK inválido")
+        if max_retransmissions < 0:
+            raise ValueError("Número máximo de retransmissões inválido")
+
         print(f"[Publisher {process_id}] A ligar ao Broker em {broker_ip}:{broker_port}...")
         client_socket.connect((broker_ip, broker_port)) #ligação TCP com o broker
         
@@ -129,7 +139,7 @@ def iniciar(process_id, config):
 
         thread_acks = threading.Thread(
             target=receber_acks,
-            args=(udp_socket, destino_broker, pendentes, ack_events, pendentes_lock, stop_acks),
+            args=(udp_socket, destino_broker, pendentes, pendentes_lock, stop_acks),
             daemon=True,
         )   
         thread_acks.start()
@@ -137,7 +147,8 @@ def iniciar(process_id, config):
 
         thread_retransmissoes = threading.Thread(
             target=retransmitir_publicacoes,
-            args=(udp_socket,destino_broker,pendentes,pendentes_lock,stop_acks,),
+            args=(udp_socket, destino_broker, pendentes, pendentes_lock, stop_acks,
+                  ack_timeout, max_retransmissions),
             daemon=True,
         )
         thread_retransmissoes.start()
@@ -146,6 +157,10 @@ def iniciar(process_id, config):
         publicacoes=config.get('publish', []) #lista de publicaçoes
         log_path = config['log'] #caminho do ficheiro para onde vão ser registadas as publicaçoes
         message_id = 0
+        publisher_seq_num = 0
+        payload_size = int(config.get('payload_size', 250))
+        if payload_size < 16:
+            raise ValueError("Tamanho do payload demasiado pequeno")
 
         start_after = float(config['start_after'])
         drain = float(config['drain'])
@@ -165,18 +180,23 @@ def iniciar(process_id, config):
 
             for i in range(count):
                 message_id += 1
-                conteudo = f"{20 + i * 0.5:.1f}"
-                seq_num = message_id
+                publisher_seq_num += 1
+                seq_num = publisher_seq_num
+                prefixo = f"{topico}|message_id={message_id}|temperature={20 + i * 0.5:.1f}|"
+                conteudo = prefixo + ("x" * max(0, payload_size - len(prefixo)))
+                conteudo = conteudo[:payload_size]
 
                 mensagem = empacotar_publicacao(MSG_PUBLISH, qos, seq_num, message_id, topico, conteudo)  #mensagem eventcast
-                evento_ack = threading.Event()
                 with pendentes_lock:
                     pendentes[message_id] = {
                         "seq_num": seq_num,
                         "dados": mensagem,
                         "ultimo_envio": time.monotonic(),
+                        "retransmissoes": 0,
+                        "qos": qos,
+                        "topico": topico,
+                        "conteudo": conteudo,
                     }
-                    ack_events[message_id] = evento_ack
                 udp_socket.sendto(mensagem, destino_broker)  #enviar por UDP ao broker
                 registar_publicacao(log_path, process_id, topico, message_id) #registar em log
                 print(
@@ -184,13 +204,6 @@ def iniciar(process_id, config):
                     f"Publicação {message_id} enviada: "
                     f"{topico} = {conteudo}"
                 )
-                confirmado = evento_ack.wait(MAX_ACK_WAIT)
-                if not confirmado:
-                    confirmado = evento_ack.wait(drain)
-                with pendentes_lock:
-                    ack_events.pop(message_id, None)
-                if not confirmado:
-                    raise TimeoutError(f"Publicação {message_id} não confirmada após o drain")
                 if i < count - 1:
                     time.sleep(intervalo)
 

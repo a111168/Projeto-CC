@@ -15,8 +15,6 @@ from protocols.subcontrol import (
 )
 from protocols.eventcast import empacotar_publicacao, desempacotar_publicacao,empacotar_ack,desempacotar_ack, MSG_PUBLISH, MSG_DELIVERY, MSG_ACK
 
-ACK_TIMEOUT = 0.25
-
 #Verifica se uma publicação corresponde a uma subscrição
 def corresponde_topico(topico, filtro):
     if filtro.endswith("/*"):
@@ -24,18 +22,20 @@ def corresponde_topico(topico, filtro):
         return topico.startswith(prefixo)
     return topico == filtro
 
-def retransmitir_pendentes(udp_socket, pendentes, pendentes_lock):
+def retransmitir_pendentes(udp_socket, pendentes, pendentes_lock, ack_timeout, max_retransmissions):
     while True:
         agora = time.monotonic()
         with pendentes_lock:
             for subscriber_id, entregas in pendentes.items():
                 for pending_key, entrega in entregas.items():
-                    if agora - entrega["ultimo_envio"] >= ACK_TIMEOUT:
+                    if (agora - entrega["ultimo_envio"] >= ack_timeout
+                            and entrega["retransmissoes"] < max_retransmissions):
                         udp_socket.sendto(entrega["mensagem"], entrega["destino"])
                         entrega["ultimo_envio"] = agora
+                        entrega["retransmissoes"] += 1
                         print(
                             f"[Broker] Publicação {pending_key[1]} não está confirmada "
-                            f"pelo subscriber {subscriber_id} após {ACK_TIMEOUT} segundos."
+                            f"pelo subscriber {subscriber_id} após {ack_timeout:.3f} segundos."
                             f"Possível perda de pacote ou ACK. A retransmitir..."
                         )
         time.sleep(0.1)
@@ -111,20 +111,41 @@ def receber_publicacao(udp_socket, subscribers, pendentes, pendentes_lock):
                 for subscriber_id, info in subscribers_snapshot: #percorre os subscribers e verifica se as publicações correspondem às suas subscrições
                     for subscricao in info["subscricoes"]:
                         if corresponde_topico(topico, subscricao["topico"]):
-                            mensagem = empacotar_publicacao(MSG_DELIVERY, min(qos, subscricao["qos"]), seq_num, message_id, topico, conteudo)
                             destino = (info["ip"], info["porta_udp"])
                             with pendentes_lock:
                                 if subscribers.get(subscriber_id) is not info:
                                     break
+                                pending_key = (topico, message_id)
+                                entregas_existentes = pendentes.get(subscriber_id, {})
+                                entrega_existente = entregas_existentes.get(pending_key)
+                                if entrega_existente is not None:
+                                    entrega_existente["ultimo_envio"] = time.monotonic()
+                                    mensagem = entrega_existente["mensagem"]
+                                    entrega_seq_num = entrega_existente["seq_num"]
+                                else:
+                                    info["seq_num"] += 1
+                                    entrega_seq_num = info["seq_num"]
+                                    mensagem = empacotar_publicacao(
+                                        MSG_DELIVERY,
+                                        min(qos, subscricao["qos"]),
+                                        entrega_seq_num,
+                                        message_id,
+                                        topico,
+                                        conteudo,
+                                    )
                                 if not pendentes.get(subscriber_id):
                                     pendentes[subscriber_id] = {}
                                     subscribers[subscriber_id]["inicio_pendente"] = time.monotonic()
-                                pendentes[subscriber_id][(topico, message_id)] = {
-                                    "seq_num": seq_num,
-                                    "mensagem": mensagem,
-                                    "destino": destino,
-                                    "ultimo_envio": time.monotonic()
-                                }
+                                if entrega_existente is None:
+                                    pendentes[subscriber_id][pending_key] = {
+                                        "seq_num": entrega_seq_num,
+                                        "mensagem": mensagem,
+                                        "destino": destino,
+                                        "ultimo_envio": time.monotonic(),
+                                        "retransmissoes": 0,
+                                    }
+                                elif subscribers[subscriber_id].get("inicio_pendente") is None:
+                                    subscribers[subscriber_id]["inicio_pendente"] = time.monotonic()
                             udp_socket.sendto(mensagem, destino)  #envia a mensagem do tipo delivery por UDP
                             print(
                                 f"[Broker] Publicacao {message_id} "
@@ -154,6 +175,7 @@ def atender_cliente(client_sock, addr, data_port, subscribers, pendentes, penden
                     "client_sock": client_sock,
                     "ultima_confirmacao": agora,
                     "inicio_pendente": None,
+                    "seq_num": 0,
                 }
             print(
                 f"[Broker] Subscriber {process_id_cliente} registado: "
@@ -213,6 +235,12 @@ def iniciar(process_id, config):
     data_port = str(config.get('data_port', '0'))
     duration = float(config['duration'])
     evict_after = float(config['evict_after'])
+    ack_timeout = float(config.get('ack_timeout', 0.250))
+    max_retransmissions = int(config.get('max_retransmissions', 3))
+    if ack_timeout <= 0:
+        raise ValueError("Timeout de ACK inválido")
+    if max_retransmissions < 0:
+        raise ValueError("Número máximo de retransmissões inválido")
 
     subscribers = {}
     pendentes = {}  #guarda as publicações que falta receber ACK para confirmar
@@ -229,7 +257,11 @@ def iniciar(process_id, config):
     # permite receber publicaçoes enquanto recebe tambem ligaçoes TCP
     thread_udp = threading.Thread(target=receber_publicacao, args=(udp_socket, subscribers, pendentes, pendentes_lock), daemon=True) 
     thread_udp.start()
-    thread_retransmissao = threading.Thread(target=retransmitir_pendentes, args=(udp_socket, pendentes, pendentes_lock), daemon=True)
+    thread_retransmissao = threading.Thread(
+        target=retransmitir_pendentes,
+        args=(udp_socket, pendentes, pendentes_lock, ack_timeout, max_retransmissions),
+        daemon=True,
+    )
     thread_retransmissao.start()
     thread_eviction = threading.Thread(
         target=evict_subscribers,
