@@ -61,6 +61,7 @@ def iniciar(process_id, config):
         duration = int(config.get('duration', 45))
         print(f"[Subscriber {process_id}] À espera de publicações UDP...")
         udp_socket.settimeout(1.0)
+        publicacoes_recebidas = set() #esta estrutura vai permitir guardar elementos e verificar se algum é repetido
         while True:
             tempo_restante = duration - (time.monotonic() - inicio)
             if tempo_restante <= 0:
@@ -70,19 +71,29 @@ def iniciar(process_id, config):
                 dados, endereco = udp_socket.recvfrom(65535) #recebe datagrama UDP do broker
                 tipo, qos, seq_num, message_id, topico, conteudo = (desempacotar_publicacao(dados))
                 if tipo == MSG_DELIVERY:
-                    print(
-                        f"[Subscriber {process_id}] Publicação recebida:\n"
-                        f"  Topico: {topico}\n"
-                        f"  Conteudo: {conteudo}\n"
-                        f"  QoS: {qos}\n"
-                        f"  MessageID: {message_id}\n"
-                    )
-                    registar_publicacao(log_path, process_id, topico, message_id)
-
+                    chave = (topico, message_id)
+                    if qos == 2 and chave in publicacoes_recebidas:
+                        print(
+                            f"[Subscriber {process_id}] "
+                            f"Duplicado G2 ignorado: "
+                            f"Topico={topico}, Message ID={message_id}"
+                        )
+                    else:
+                        print(
+                            f"[Subscriber {process_id}] Publicação recebida:\n"
+                            f"  Topico: {topico}\n"
+                            f"  Conteudo: {conteudo[:60]}...\n"
+                            f"  Payload: {len(conteudo.encode('utf-8'))} bytes\n"
+                            f"  QoS: {qos}\n"
+                            f"  Message ID: {message_id}\n"
+                            f"  Seq Num: {seq_num}"
+                        )
+                        registar_publicacao(log_path, process_id, topico, message_id)
+                        if qos == 2:
+                            publicacoes_recebidas.add(chave)
                     ack = empacotar_ack(seq_num, message_id, topico)
                     udp_socket.sendto(ack, endereco)
-
-                    print(f"[Subscriber {process_id}]" f" ACK enviado para MessageID {message_id} (SeqNum {seq_num})")
+                    print (f"[Subscriber {process_id}] ACK enviado para MessageID {message_id} (SeqNum {seq_num})")
             except socket.timeout:
                 continue
             except (ValueError, UnicodeDecodeError) as e:
