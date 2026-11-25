@@ -109,7 +109,7 @@ def receber_publicacao(udp_socket, subscribers, pendentes, pendentes_lock):
                 with pendentes_lock:
                     subscribers_snapshot = list(subscribers.items())
                 for subscriber_id, info in subscribers_snapshot: #percorre os subscribers e verifica se as publicações correspondem às suas subscrições
-                    for subscricao in info["subscricoes"]:
+                    for subscricao in sorted(info["subscricoes"], key=lambda s: s["qos"], reverse=True):
                         if corresponde_topico(topico, subscricao["topico"]):
                             destino = (info["ip"], info["porta_udp"])
                             with pendentes_lock:
