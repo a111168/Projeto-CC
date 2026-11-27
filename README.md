@@ -142,6 +142,18 @@ Para aplicar a mesma perda em vários sentidos, executar `netem` separadamente n
 
 Começar com 10% ou 20%. Repetir com 30% apenas depois de confirmar o funcionamento inicial.
 
+## Teste com delay
+sudo tc qdisc replace dev eth0 root netem delay 100ms
+
+## Teste com jitter
+sudo tc qdisc replace dev eth0 root netem delay 100ms 30ms
+
+## Teste com duplicados
+sudo tc qdisc replace dev eth0 root netem duplicate 20%
+
+## Teste com todos
+sudo tc qdisc replace dev eth0 root netem delay 100ms 30ms loss 20% duplicate 20%
+
 ## Observar retransmissões
 
 No publisher:
