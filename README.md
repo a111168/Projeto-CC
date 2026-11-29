@@ -195,38 +195,83 @@ Os identificadores têm âmbitos diferentes:
 Um ACK devolve o `message_id` da publicação e o `seq_num` do salto em que a
 transmissão foi feita.
 
-## Testar expulsão de subscriber
+## Testes da Fase 3
 
-Este teste deve ser executado sem `netem`, para distinguir a suspensão do
-subscriber de uma perda de rede. Confirmar também que o `sub1` tem uma duração
-suficientemente longa:
+Os testes seguintes verificam G2, fan-out independente, seletividade e filtros
+sobrepostos. São os requisitos da Fase 3 (enunciado, §6, p. 9); a semântica de
+G1/G2 está em §4, pp. 4–5, e as regras de filtros sobrepostos em §3.4, p. 3.
 
-```ini
-duration = 300
-```
-
-Iniciar primeiro o broker. No terminal do `broker1` pode guardar-se o output
-num ficheiro para análise posterior:
+Executar cada cenário separadamente. Em cada terminal CORE, começar na raiz
+do projeto, isto é, a diretoria que contém `run.sh` e `configs/`. Confirmar
+antes de executar os comandos:
 
 ```bash
-./run.sh broker --id b1 --config configs/broker1.conf >/tmp/broker.log 2>&1
+pwd
+ls run.sh configs
 ```
 
-No terminal do `sub1`, iniciar apenas uma instância do subscriber em
-background:
+Se `run.sh` não aparecer, mudar para a raiz do projeto com
+`cd /path/to/Projeto-CC`, substituindo o caminho pelo caminho real do projeto.
+Os comandos abaixo assumem que já estás nessa diretoria.
+
+Antes de começar:
+
+1. Terminar processos de testes anteriores.
+2. Remover `netem` nos nós em que tenha sido aplicado:
+
+   ```bash
+   sudo tc qdisc del dev eth0 root
+   ```
+
+   Se o comando disser que não existe uma disciplina `qdisc`, não havia perda
+   configurada nesse nó.
+3. Limpar os logs relevantes, sem remover a diretoria:
+
+   ```bash
+   : > /tmp/tp2/pub1.log
+   : > /tmp/tp2/sub1.log
+   : > /tmp/tp2/sub2.log
+   : > /tmp/tp2/sub3.log
+   ```
+
+4. Iniciar o broker antes dos subscribers e o publisher por último. Manter
+   `start_after` para dar tempo aos subscribers de completar as subscrições
+   antes da primeira publicação.
+
+### 1. G2 com perda de ACK
+
+Este teste verifica que o subscriber não escreve duas vezes a mesma publicação
+QoS 2, mesmo que o ACK se perca. O subscriber deve voltar a enviar ACK quando
+recebe uma retransmissão duplicada. (Enunciado, §4, pp. 4–5.)
+
+Configuração (substituir a linha existente de subscrição, não acrescentar uma
+segunda subscrição):
+
+- `pub1.conf`: manter o fluxo em `qos=2`;
+- `sub2.conf`: manter a subscrição em `qos=2`;
+- executar apenas `sub2` neste cenário, para o resultado não ser confundido
+  com uma subscrição QoS 1.
+
+No terminal do `broker1`, iniciar o broker para acompanhar as retransmissões:
 
 ```bash
-./run.sh subscriber --id s1 --config configs/sub1.conf &
+./run.sh broker --id b1 --config configs/broker1.conf
 ```
 
-Obter o PID:
+No terminal do `sub2`, iniciar o subscriber em primeiro plano:
 
 ```bash
-pgrep -f subscriber
+./run.sh subscriber --id s2 --config configs/sub2.conf
 ```
 
-Deve aparecer apenas um PID. Se aparecerem vários, são execuções anteriores;
-confirmar cada um com `ps` e terminar as instâncias antigas antes de continuar.
+Esperar que o terminal mostre que o subscriber estabeleceu a sessão e enviou a
+subscrição. Mantendo esse processo em execução, abrir um segundo terminal para
+o mesmo nó `sub2` e aplicar a perda:
+
+```bash
+cd /path/to/Projeto-CC
+sudo tc qdisc replace dev eth0 root netem loss 10%
+```
 
 No terminal do `pub1`, iniciar o publisher:
 
@@ -234,14 +279,215 @@ No terminal do `pub1`, iniciar o publisher:
 ./run.sh publisher --id p1 --config configs/pub1.conf
 ```
 
-Depois, no terminal do `sub1`, suspender o processo, substituindo `<PID>` pelo
-valor obtido:
+Quando o publisher terminar, voltar ao terminal onde o subscriber está a
+correr e carregar `Ctrl+C`. Depois, no segundo terminal de `sub2`, remover
+`netem`:
 
 ```bash
-kill -STOP <PID>
+sudo tc qdisc del dev eth0 root
 ```
 
-o valor `evict_after` do broker:
+O `netem` em `sub2` afeta os ACKs UDP que saem desse nó. Espera-se observar
+retransmissões no broker e mensagens `Duplicado G2 ignorado` no subscriber.
+Cada duplicado deve receber ACK, apesar de não ser escrito novamente no log.
+As mensagens de diagnóstico aparecem nos terminais do broker e do subscriber.
+
+Confirmar os registos:
+
+```bash
+wc -l /tmp/tp2/pub1.log /tmp/tp2/sub2.log
+awk '{print $4}' /tmp/tp2/sub2.log | sort -n | uniq -d
+awk '{print $4}' /tmp/tp2/sub2.log | sort -n | uniq | wc -l
+```
+
+Com a configuração atual de 200 publicações, espera-se 200 linhas no log do
+publisher, 200 no do `sub2`, 200 IDs únicos e nenhuma saída no comando de IDs
+duplicados. Se o publisher reportar publicações sem ACK ao terminar `drain`,
+o teste não passou: guarda os logs e a captura para investigar antes de
+repeti-lo.
+
+### 2. Fan-out independente
+
+Este teste verifica que a falta de ACK de um subscriber não impede a entrega
+ao outro. O estado pendente tem de ser independente por subscriber (enunciado,
+§2, p. 1, e §6, p. 9).
+
+Iniciar o broker e os subscribers em primeiro plano, cada um no seu terminal.
+Esperar que ambos estabeleçam a sessão e enviem as subscrições. No segundo
+terminal do nó `sub1`, aplicar perda total aos datagramas de saída:
+
+```bash
+cd /path/to/Projeto-CC
+sudo tc qdisc replace dev eth0 root netem loss 100%
+```
+
+Executar o publisher em `pub1`:
+
+```bash
+./run.sh publisher --id p1 --config configs/pub1.conf
+```
+
+Como o `netem` foi aplicado depois da subscrição, o `sub1` continua a receber
+publicações, mas os seus ACKs UDP de saída perdem-se. O `sub2`, sem perda,
+deve continuar a confirmar as suas entregas. Com `evict_after = 5`, o broker
+deve expirar o `sub1` sem deixar de confirmar as entregas ao `sub2`.
+Espera-se que o `sub2` registe as 200 publicações e que o broker indique a
+expiração do `sub1`.
+
+Depois de recolher os logs, carregar `Ctrl+C` nos terminais dos subscribers.
+No segundo terminal de `sub1`, remover a perda:
+
+```bash
+sudo tc qdisc del dev eth0 root
+```
+
+Verificar o log do `sub2`:
+
+```bash
+wc -l /tmp/tp2/sub2.log
+awk '{print $4}' /tmp/tp2/sub2.log | sort -n | uniq | wc -l
+```
+
+
+### 3. Seletividade dos filtros
+
+Este teste verifica que cada subscriber recebe apenas os tópicos pedidos
+(enunciado, §3.4, p. 3, e §6, p. 9).
+
+Preparar temporariamente três configurações. Substituir todas as linhas
+`publish`/`subscribe` anteriores dos respetivos ficheiros; não deixar os fluxos
+ou filtros antigos ativos:
+
+- `pub1.conf`: dois fluxos, ambos com 20 publicações:
+
+  ```ini
+  publish = north/station7/temperature qos=2 count=20 rate=10
+  publish = north/station7/humidity qos=2 count=20 rate=10
+  ```
+
+- `sub1.conf`:
+
+  ```ini
+  subscribe = north/station7/temperature qos=2
+  ```
+
+- `sub2.conf`:
+
+  ```ini
+  subscribe = north/station7/humidity qos=2
+  ```
+
+`sub3.conf` já subscreve `south/*`; pode ser usado como controlo negativo:
+nenhum dos dois fluxos `north/...` deve chegar-lhe.
+
+Limpar os logs e iniciar o broker, os três subscribers e, por último, o
+publisher. No fim, interromper os subscribers com `Ctrl+C` e verificar:
+
+```bash
+grep -c ' north/station7/temperature ' /tmp/tp2/sub1.log
+grep -c ' north/station7/humidity ' /tmp/tp2/sub1.log
+grep -c ' north/station7/temperature ' /tmp/tp2/sub2.log
+grep -c ' north/station7/humidity ' /tmp/tp2/sub2.log
+wc -l /tmp/tp2/sub3.log
+```
+
+Esperado: 20 temperaturas em `sub1`, zero humidades em `sub1`, zero
+temperaturas em `sub2`, 20 humidades em `sub2` e zero entregas em `sub3`.
+Os filtros são aplicados no arranque; não é necessário testar subscrições
+dinâmicas nesta fase.
+
+### 4. Filtros sobrepostos e QoS efetivo
+
+Este teste verifica que vários filtros do mesmo subscriber não causam várias
+cópias, e que a entrega usa o QoS mais forte entre os filtros correspondentes,
+sem exceder o QoS publicado (enunciado, §3.4, p. 3, e §4, p. 5).
+
+Preparar temporariamente. Substituir as linhas `publish` e `subscribe`
+anteriores; não as acrescentar às configurações do teste precedente:
+
+- `pub1.conf`: um fluxo com 20 publicações:
+
+  ```ini
+  publish = north/station7/temperature qos=2 count=20 rate=10
+  ```
+
+- `sub1.conf`: estes três filtros sobrepostos:
+
+  ```ini
+  subscribe = north/station7/temperature qos=1
+  subscribe = north/station7/* qos=2
+  subscribe = north/* qos=1
+  ```
+
+Executar apenas `sub1` como subscriber, sem perdas, e iniciar o publisher
+depois de o subscriber confirmar que enviou as subscrições. No terminal do
+subscriber, as entregas devem indicar `QoS: 2`.
+
+Na captura do Wireshark no `broker1`, filtrar as entregas broker → `sub1`:
+
+```text
+ip.src == 10.0.3.20 && ip.dst == 10.0.2.31 && udp.srcport == 7311
+```
+
+Esperado: 20 datagramas de entrega, uma cópia por publicação. No log:
+
+```bash
+wc -l /tmp/tp2/sub1.log
+awk '{print $4}' /tmp/tp2/sub1.log | sort -n | uniq -d
+```
+
+Esperado: 20 linhas e nenhuma saída de IDs duplicados. Este ensaio é sem
+perdas: duplicados causados por retransmissão em G1 são um comportamento
+diferente dos duplicados causados por filtros sobrepostos.
+
+Para verificar também que o QoS da publicação limita o QoS da subscrição,
+repetir o ensaio com o fluxo do publisher em `qos=1`, mantendo os filtros
+sobrepostos. As entregas devem agora indicar `QoS: 1`, mesmo que um dos filtros
+tenha `qos=2` (enunciado, §4, p. 5).
+
+No fim de cada teste, repor as configurações originais. Estes cenários usam
+subscrições iniciais, conforme a chave `subscribe`; subscrições e cancelamentos
+durante a execução (`at`) pertencem à Fase 4.
+
+## Testar expulsão de subscriber
+
+Este teste verifica que o broker expira um subscriber que não confirma as
+entregas. A perda é aplicada apenas depois da subscrição; o processo
+permanece ativo e deve ser terminado com `Ctrl+C` depois de recolher os
+resultados. Confirmar também que o `sub1` tem uma duração suficientemente
+longa:
+
+```ini
+duration = 300
+```
+
+Iniciar primeiro o broker no terminal do `broker1`:
+
+```bash
+./run.sh broker --id b1 --config configs/broker1.conf
+```
+
+No terminal do `sub1`, iniciar o subscriber em primeiro plano:
+
+```bash
+./run.sh subscriber --id s1 --config configs/sub1.conf
+```
+
+Esperar que o terminal confirme a subscrição. Num segundo terminal do mesmo nó
+`sub1`, aplicar perda total aos datagramas de saída:
+
+```bash
+cd /path/to/Projeto-CC
+sudo tc qdisc replace dev eth0 root netem loss 100%
+```
+
+No terminal do `pub1`, iniciar o publisher:
+
+```bash
+./run.sh publisher --id p1 --config configs/pub1.conf
+```
+
+Confirmar que o broker tem o valor `evict_after` configurado:
 
 ```ini
 evict_after = 5
@@ -263,18 +509,18 @@ O publisher deve continuar a receber os ACKs das publicações do broker. O log
 do subscriber pode conter várias linhas repetidas da mesma publicação, pois as
 retransmissões são permitidas pela política G1.
 
-Para guardar os logs, o broker deve ter sido iniciado com o redirecionamento
-para `/tmp/broker.log`. Consultar:
+Consultar as mensagens do broker no terminal onde está a correr e as
+publicações recebidas no log do subscriber:
 
 ```bash
-tail -n 50 /tmp/broker.log
 tail -n 30 /tmp/tp2/sub1.log
 ```
 
-Retomar, se necessário:
+Depois de recolher a evidência, carregar `Ctrl+C` no terminal onde `sub1`
+está a correr e remover `netem` no segundo terminal do mesmo nó:
 
 ```bash
-kill -CONT <PID>
+sudo tc qdisc del dev eth0 root
 ```
 
 ## Remover perdas
