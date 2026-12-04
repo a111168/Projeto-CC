@@ -5,14 +5,43 @@ from protocols.subcontrol import (
     desempacotar_connack,
     empacotar_connect_sub,
     empacotar_subscribe,
+    empacotar_unsubscribe,
     receber_mensagem,
     MSG_CONNACK,
 )
 from protocols.eventcast import desempacotar_publicacao, empacotar_ack, MSG_DELIVERY
 from log import registar_publicacao
 
+
+def _preparar_acoes(config):
+    acoes = []
+    for ordem, acao in enumerate(config.get('at', [])):
+        try:
+            instante = float(acao['_main'])
+        except (KeyError, ValueError) as erro:
+            raise ValueError(f"Instante de ação 'at' inválido: {acao}") from erro
+        if instante < 0:
+            raise ValueError(f"Instante de ação 'at' inválido: {instante}")
+
+        tem_subscribe = 'subscribe' in acao
+        tem_unsubscribe = 'unsubscribe' in acao
+        if tem_subscribe == tem_unsubscribe:
+            raise ValueError(f"Ação 'at' inválida: {acao}")
+        if tem_subscribe:
+            if 'qos' not in acao:
+                raise ValueError(f"Ação subscribe sem qos: {acao}")
+            qos = int(acao['qos'])
+            if qos not in (1, 2):
+                raise ValueError(f"QoS inválido na ação 'at': {qos}")
+            acoes.append((instante, ordem, 'subscribe', acao['subscribe'], qos))
+        else:
+            acoes.append((instante, ordem, 'unsubscribe', acao['unsubscribe'], None))
+    return sorted(acoes)
+
+
 def iniciar(process_id, config):
     inicio = time.monotonic() #inicio do subscriber
+    acoes = _preparar_acoes(config)
     broker_info = config.get('broker_control') #endereço do broker
     log_path = config['log'] #caminho do ficheiro log
     if not broker_info:
@@ -58,25 +87,53 @@ def iniciar(process_id, config):
             client_socket.sendall(msg_sub)
             print(f"[Subscriber {process_id}] Enviou subscrição: {topico} qos={qos}")
 
-        duration = int(config.get('duration', 45))
+        proxima_acao = 0
+        duration = float(config.get('duration', 45))
         print(f"[Subscriber {process_id}] À espera de publicações UDP...")
-        udp_socket.settimeout(1.0)
         publicacoes_recebidas = set() #esta estrutura vai permitir guardar elementos e verificar se algum é repetido
         while True:
-            tempo_restante = duration - (time.monotonic() - inicio)
+            tempo_decorrido = time.monotonic() - inicio
+            tempo_restante = duration - tempo_decorrido
             if tempo_restante <= 0:
                 break
-            udp_socket.settimeout(min(1.0, tempo_restante))
+            while proxima_acao < len(acoes) and acoes[proxima_acao][0] <= tempo_decorrido:
+                _, _, tipo_acao, topico, qos = acoes[proxima_acao]
+                if tipo_acao == 'subscribe':
+                    mensagem = empacotar_subscribe(topico, qos)
+                    print(
+                        f"[Subscriber {process_id}] Subscrição temporizada: "
+                        f"{topico} qos={qos}"
+                    )
+                else:
+                    mensagem = empacotar_unsubscribe(topico)
+                    print(f"[Subscriber {process_id}] Cancelamento temporizado: {topico}")
+                client_socket.sendall(mensagem)
+                proxima_acao += 1
+
+            timeout = min(1.0, tempo_restante)
+            if proxima_acao < len(acoes):
+                ate_acao = max(0.0, acoes[proxima_acao][0] - tempo_decorrido)
+                timeout = min(timeout, ate_acao)
+            udp_socket.settimeout(timeout)
             try:
                 dados, endereco = udp_socket.recvfrom(65535) #recebe datagrama UDP do broker
-                tipo, qos, seq_num, message_id, topico, conteudo = (desempacotar_publicacao(dados))
+                (
+                    tipo,
+                    qos,
+                    seq_num,
+                    message_id,
+                    publisher_id,
+                    topico,
+                    conteudo,
+                ) = desempacotar_publicacao(dados)
                 if tipo == MSG_DELIVERY:
-                    chave = (topico, message_id)
+                    chave = (publisher_id, topico, message_id)
                     if qos == 2 and chave in publicacoes_recebidas:
                         print(
                             f"[Subscriber {process_id}] "
                             f"Duplicado G2 ignorado: "
-                            f"Topico={topico}, Message ID={message_id}"
+                            f"Publisher={publisher_id}, Topico={topico}, "
+                            f"Message ID={message_id}"
                         )
                     else:
                         print(
@@ -85,13 +142,20 @@ def iniciar(process_id, config):
                             f"  Conteudo: {conteudo[:60]}...\n"
                             f"  Payload: {len(conteudo.encode('utf-8'))} bytes\n"
                             f"  QoS: {qos}\n"
+                            f"  Publisher ID: {publisher_id}\n"
                             f"  Message ID: {message_id}\n"
                             f"  Seq Num: {seq_num}"
                         )
-                        registar_publicacao(log_path, process_id, topico, message_id)
+                        registar_publicacao(
+                            log_path,
+                            process_id,
+                            topico,
+                            message_id,
+                            publisher_id,
+                        )
                         if qos == 2:
                             publicacoes_recebidas.add(chave)
-                    ack = empacotar_ack(seq_num, message_id, topico)
+                    ack = empacotar_ack(seq_num, message_id, publisher_id, topico)
                     udp_socket.sendto(ack, endereco)
                     print (f"[Subscriber {process_id}] ACK enviado para MessageID {message_id} (SeqNum {seq_num})")
             except socket.timeout:

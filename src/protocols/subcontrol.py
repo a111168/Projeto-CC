@@ -8,12 +8,15 @@ CONNECT_SUB_FORMAT = '!HH'
 CONNECT_SUB_SIZE = struct.calcsize(CONNECT_SUB_FORMAT)
 SUBSCRIBE_FORMAT = '!HH'
 SUBSCRIBE_SIZE = struct.calcsize(SUBSCRIBE_FORMAT)
+UNSUBSCRIBE_FORMAT = '!H'
+UNSUBSCRIBE_SIZE = struct.calcsize(UNSUBSCRIBE_FORMAT)
 
 MSG_CONNECT_PUB = 1
 MSG_CONNECT_SUB = 2
 MSG_CONNACK = 3
 MSG_SUBSCRIBE = 4
 MSG_UNSUBSCRIBE = 5
+MSG_CONNECT_BROKER = 6
 
 
 def _encode_text(value):
@@ -72,6 +75,18 @@ def desempacotar_connect_sub(payload):
     return _decode_text(payload[CONNECT_SUB_SIZE:]), udp_port
 
 
+def empacotar_connect_broker(process_id, udp_port):
+    process_id_bytes = _encode_text(process_id)
+    if not 1 <= udp_port <= 65535:
+        raise ValueError("Porta UDP inválida")
+    payload = struct.pack(CONNECT_SUB_FORMAT, len(process_id_bytes), udp_port) + process_id_bytes
+    return empacotar_mensagem(MSG_CONNECT_BROKER, payload)
+
+
+def desempacotar_connect_broker(payload):
+    return desempacotar_connect_sub(payload)
+
+
 def empacotar_connack(data_port):
     if not 1 <= data_port <= 65535:
         raise ValueError("Porta de dados inválida")
@@ -104,6 +119,21 @@ def desempacotar_subscribe(payload):
     if qos not in (1, 2):
         raise ValueError("QoS inválido")
     return _decode_text(payload[SUBSCRIBE_SIZE:]), qos
+
+
+def empacotar_unsubscribe(topic_filter):
+    topic_bytes = _encode_text(topic_filter)
+    payload = struct.pack(UNSUBSCRIBE_FORMAT, len(topic_bytes)) + topic_bytes
+    return empacotar_mensagem(MSG_UNSUBSCRIBE, payload)
+
+
+def desempacotar_unsubscribe(payload):
+    if len(payload) < UNSUBSCRIBE_SIZE:
+        raise ValueError("UNSUBSCRIBE incompleto")
+    (topic_length,) = struct.unpack(UNSUBSCRIBE_FORMAT, payload[:UNSUBSCRIBE_SIZE])
+    if len(payload) != UNSUBSCRIBE_SIZE + topic_length:
+        raise ValueError("Tamanho de UNSUBSCRIBE inválido")
+    return _decode_text(payload[UNSUBSCRIBE_SIZE:])
 
 
 def desempacotar_cabecalho(bytes_recebidos):

@@ -1,7 +1,7 @@
 import sys
 
 def ler_configuracao(caminho_ficheiro):
-    chaves_lista = ["publish", "subscribe"] 
+    chaves_lista = ["publish", "subscribe", "at", "peer"]
 
     config = {}
 

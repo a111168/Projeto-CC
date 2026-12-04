@@ -24,7 +24,7 @@ def receber_acks(udp_socket, destino_esperado, pendentes, lock, stop_event):
                 print(f"[Publisher] ACK recebido de endereço inesperado: {endereco}")
                 continue    
 
-            seq_num, message_id, _ = desempacotar_ack(dados)
+            seq_num, message_id, publisher_id, _ = desempacotar_ack(dados)
 
         except socket.timeout:
             continue
@@ -42,7 +42,10 @@ def receber_acks(udp_socket, destino_esperado, pendentes, lock, stop_event):
             if mensagem is None:
                 continue
 
-            if mensagem["seq_num"] != seq_num:
+            if (
+                mensagem["seq_num"] != seq_num
+                or mensagem["publisher_id"] != publisher_id
+            ):
                 print(
                     f"[Publisher] ACK incompatível: "
                     f"message_id={message_id}, seq_num={seq_num}"
@@ -71,6 +74,7 @@ def retransmitir_publicacoes(udp_socket, destino, pendentes, lock, stop_event, a
                         mensagem["qos"],
                         mensagem["seq_num"],
                         message_id,
+                        mensagem["publisher_id"],
                         mensagem["topico"],
                         mensagem["conteudo"],
                     )
@@ -186,19 +190,30 @@ def iniciar(process_id, config):
                 conteudo = prefixo + ("x" * max(0, payload_size - len(prefixo)))
                 conteudo = conteudo[:payload_size]
 
-                mensagem = empacotar_publicacao(MSG_PUBLISH, qos, seq_num, message_id, topico, conteudo)  #mensagem eventcast
+                mensagem = empacotar_publicacao(
+                    MSG_PUBLISH,
+                    qos,
+                    seq_num,
+                    message_id,
+                    process_id,
+                    topico,
+                    conteudo,
+                )
                 with pendentes_lock:
                     pendentes[message_id] = {
                         "seq_num": seq_num,
                         "dados": mensagem,
                         "ultimo_envio": time.monotonic(),
                         "retransmissoes": 0,
+                        "publisher_id": process_id,
                         "qos": qos,
                         "topico": topico,
                         "conteudo": conteudo,
                     }
                 udp_socket.sendto(mensagem, destino_broker)  #enviar por UDP ao broker
-                registar_publicacao(log_path, process_id, topico, message_id) #registar em log
+                registar_publicacao(
+                    log_path, process_id, topico, message_id, process_id
+                ) #registar em log
                 print(
                     f"[Publisher {process_id}] "
                     f"Publicação {message_id} enviada: "
