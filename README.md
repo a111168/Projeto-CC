@@ -565,3 +565,167 @@ Relatório do teste:
 - número de retransmissões;
 - tempo até à expulsão, caso exista;
 - número total de pacotes UDP mostrados no Wireshark.
+
+## Testes da Fase 4: vários brokers
+
+Os cenários abaixo verificam a cadeia `broker1 — broker2 — broker3`, as ações
+`at` e a recuperação de entregas pendentes entre brokers. Correspondem aos
+requisitos do enunciado, §3.5, pp. 3–4, e §6, p. 9. Executar cada cenário
+separadamente na topologia CORE da Fase 4.
+
+Em cada terminal CORE, entrar na diretoria partilhada do projeto:
+
+```bash
+cd /media/sf_Projeto-CC
+```
+
+Confirmar que existem as configurações:
+
+```bash
+ls configs/broker1-phase4.conf configs/broker2.conf configs/broker3.conf \
+   configs/pub1.conf configs/sub3-broker3.conf
+```
+
+Os logs são escritos dentro dos nós CORE em `/tmp/tp2`; criar a diretoria
+antes de iniciar os processos, se ainda não existir:
+
+```bash
+mkdir -p /tmp/tp2
+```
+
+### Percurso broker1 → broker2 → broker3
+
+1. Limpar os logs no nó `pub1` e no nó `broker3`:
+
+   ```bash
+   : > /tmp/tp2/pub1.log
+   : > /tmp/tp2/sub3.log
+   ```
+
+2. Iniciar um broker por terminal, nesta ordem:
+
+   ```bash
+   # broker3
+   ./run.sh broker --id b3 --config configs/broker3.conf
+   ```
+
+   ```bash
+   # broker2
+   ./run.sh broker --id b2 --config configs/broker2.conf
+   ```
+
+   ```bash
+   # broker1
+   ./run.sh broker --id b1 --config configs/broker1-phase4.conf
+   ```
+
+   Confirmar nos terminais que `broker2` estabeleceu sessão com os dois
+   vizinhos e que `broker1` e `broker3` estabeleceram sessão com `broker2`.
+   A ligação é apenas entre vizinhos imediatos; `broker1` não se liga
+   diretamente a `broker3`.
+
+3. No nó `sub3`, iniciar o subscriber ligado ao `broker3`:
+
+   ```bash
+   ./run.sh subscriber --id s3 --config configs/sub3-broker3.conf
+   ```
+
+   No nó `pub1`, iniciar o publisher ligado ao `broker1`:
+
+   ```bash
+   ./run.sh publisher --id p1 --config configs/pub1.conf
+   ```
+
+   O filtro `north/*` de `s3` deve corresponder às publicações `north/...` de
+   `pub1`. Espera-se que os 200 `message_id` publicados cheguem ao log de
+   `s3`, apesar de estarem ligados a brokers diferentes:
+
+   ```bash
+   wc -l /tmp/tp2/pub1.log /tmp/tp2/sub3.log
+   diff -u <(awk '{print $4}' /tmp/tp2/pub1.log | sort -n) \
+           <(awk '{print $4}' /tmp/tp2/sub3.log | sort -n)
+   awk 'NF != 4 { print "Número de campos inválido na linha", NR; erro=1 }
+        END { exit erro }' /tmp/tp2/pub1.log /tmp/tp2/sub3.log
+   ```
+
+   Espera-se 200 linhas em cada ficheiro, nenhuma diferença de IDs e quatro
+   campos por linha. A captura Wireshark deve mostrar EventCast nas ligações
+   `broker1—broker2` e `broker2—broker3`.
+
+### Subscrição remota feita depois do arranque
+
+Este cenário verifica que uma subscrição criada durante a execução passa a
+receber publicações, como exige o enunciado (§3.5, p. 4). Executar primeiro
+os brokers e confirmar as sessões, como no cenário anterior.
+
+Temporariamente, em `configs/sub3-broker3.conf`, remover as linhas
+`subscribe` iniciais e usar:
+
+```ini
+at = 2 subscribe=north/* qos=2
+```
+
+Limpar `/tmp/tp2/pub1.log` e `/tmp/tp2/sub3.log`. Iniciar o publisher em
+`pub1`; cerca de cinco segundos depois, iniciar `s3` em `broker3` com a
+configuração temporária:
+
+```bash
+./run.sh publisher --id p1 --config configs/pub1.conf
+```
+
+```bash
+./run.sh subscriber --id s3 --config configs/sub3-broker3.conf
+```
+
+O publisher publica durante aproximadamente 20 segundos. O terminal de `s3`
+deve primeiro mostrar a sessão estabelecida e, dois segundos após o arranque
+do subscriber, `Subscrição temporizada`. Depois dessa ação, `s3` deve registar
+publicações que ainda estão a ser emitidas. Não se espera que receba as
+publicações anteriores à subscrição. Repor as linhas `subscribe` originais no
+fim do teste.
+
+### Reconexão de peer e reenvio de pendências
+
+Este teste interrompe apenas os datagramas EventCast de `broker2` para
+`broker1`, deixando a sessão TCP disponível para demonstrar a deteção da falta
+de ACK, o encerramento/religação do peer e o reenvio de pendências. Requer
+`iptables` nos nós CORE.
+
+Iniciar os três brokers e `s3` como no primeiro cenário. No nó `broker2`,
+adicionar uma regra que descarta apenas UDP de EventCast destinado a
+`broker1`:
+
+```bash
+sudo iptables -I OUTPUT 1 -p udp -d 10.0.3.20 \
+  --sport 7311 --dport 7311 -j DROP
+```
+
+Iniciar `pub1`. No terminal de `broker1`, esperar pela mensagem de peer que
+não confirmou após o limite de retransmissões e pela indicação de uma nova
+sessão com `broker2`. Assim que a nova sessão aparecer, remover a regra no nó
+`broker2`:
+
+```bash
+sudo iptables -D OUTPUT -p udp -d 10.0.3.20 \
+  --sport 7311 --dport 7311 -j DROP
+```
+
+O broker deve confirmar as pendências após a reconexão. `s3` deve terminar com
+200 IDs únicos, sem publicações perdidas nem duplicadas no registo G2:
+
+```bash
+wc -l /tmp/tp2/pub1.log /tmp/tp2/sub3.log
+awk '{print $4}' /tmp/tp2/sub3.log | sort -n | uniq -d
+awk '{print $4}' /tmp/tp2/sub3.log | sort -n | uniq | wc -l
+```
+
+Esperado: 200 linhas no publisher e no subscriber, nenhuma saída para IDs
+duplicados e 200 IDs únicos. Se `iptables` não estiver disponível, não executar
+este cenário com uma regra global de perda: isso também pode interromper a
+sessão de controlo TCP e não isola a falha de ACK pretendida.
+
+No fim de cada cenário, terminar os processos com `Ctrl+C`, remover regras
+temporárias e repor as configurações originais. O campo `publisher_id` usado
+no protocolo entre brokers não altera o formato dos ficheiros de registo:
+cada linha continua a ter exatamente `<timestamp_ms> <id> <topico>
+<message_id>`, conforme o enunciado, §5.2, p. 8.

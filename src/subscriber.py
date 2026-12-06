@@ -151,7 +151,6 @@ def iniciar(process_id, config):
                             process_id,
                             topico,
                             message_id,
-                            publisher_id,
                         )
                         if qos == 2:
                             publicacoes_recebidas.add(chave)

@@ -211,9 +211,7 @@ def iniciar(process_id, config):
                         "conteudo": conteudo,
                     }
                 udp_socket.sendto(mensagem, destino_broker)  #enviar por UDP ao broker
-                registar_publicacao(
-                    log_path, process_id, topico, message_id, process_id
-                ) #registar em log
+                registar_publicacao(log_path, process_id, topico, message_id) #registar em log
                 print(
                     f"[Publisher {process_id}] "
                     f"Publicação {message_id} enviada: "
