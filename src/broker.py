@@ -161,9 +161,10 @@ def retransmitir_pendentes(
                     f"pelo {recetor} após {ack_timeout:.3f} segundos. "
                     "A retransmitir..."
                 )
-            except OSError:
-                if not stop_event.is_set():
-                    raise
+            except OSError as erro:
+                if stop_event.is_set():
+                    return
+                print(f"[Broker] ERro na retransmissão: {erro}", flush=True)
         stop_event.wait(0.1)
 
 
@@ -412,10 +413,12 @@ def receber_publicacao(
             )
         except socket.timeout:
             continue
-        except OSError:
-            if not stop_event.is_set():
-                raise
-            break
+        except OSError as erro:
+            if stop_event.is_set():
+                break
+            print(f"[Broker] Erro UDP: {erro}", flush=True)
+            stop_event.wait(0.1)
+            continue
         except ValueError as erro:
             print(f"[Broker] Publicação UDP inválida: {erro}")
 
@@ -574,7 +577,7 @@ def atender_cliente(
                     )
         if peer_info is not None:
             with pendentes_lock:
-                if peers.get(process_id_cliente) is peer_info:
+                if (peers.get(process_id_cliente) is peer_info and peer_info["client_sock"] is client_sock):
                     peer_info["connected"] = False
                     peer_info["client_sock"] = None
         client_sock.close()
